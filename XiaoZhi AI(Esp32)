@@ -1,0 +1,692 @@
+/**
+ * @file main.cpp
+ * @brief ESP32 AI Voice Assistant - XiaoZhi Robot V3.0 Optimized
+ * @version 3.0
+ * @license MIT
+ * 
+ * Hardware:
+ * ESP32-WROOM-32(PSRAM推荐) | INMP441 I2S麦 | MAX98357A功放 | ST7735 TFT(可选)
+ * Cloud Service:
+ * Baidu ASR/TTS | iFLYTEK Spark LLM
+ */
+#include <Arduino.h>
+#include <WiFi.h>
+#include <HTTPClient.h>
+#include <ArduinoJson.h>
+#include <driver/i2s.h>
+#include <WebSocketsClient.h>
+#include <mbedtls/base64.h>
+#include <mbedtls/md.h>
+#include <SPIFFS.h>
+#include <libhelix-mp3.h>
+
+// ===================== 配置区【必须修改】=====================
+// WiFi
+const char* WIFI_SSID     = "你的WiFi名称";
+const char* WIFI_PASSWORD = "你的WiFi密码";
+
+// 百度AI
+const char* BAIDU_API_KEY    = "百度API Key";
+const char* BAIDU_SECRET_KEY = "百度Secret Key";
+
+// 讯飞星火
+const char* XF_APP_ID     = "讯飞APPID";
+const char* XF_API_KEY    = "讯飞APIKey";
+const char* XF_API_SECRET = "讯飞APISecret";
+
+// I2S 引脚 INMP441麦克风
+#define I2S_MIC_SD   22
+#define I2S_MIC_WS   15
+#define I2S_MIC_SCK  4
+
+// I2S 引脚 MAX98357A喇叭
+#define I2S_AMP_DIN  25
+#define I2S_AMP_BCLK 26
+#define I2S_AMP_LRC  27
+
+// ST7735屏幕引脚(可选)
+#define TFT_CS   5
+#define TFT_RST  12
+#define TFT_DC   13
+#define TFT_SCLK 18
+#define TFT_MOSI 23
+
+// 音频参数
+#define SAMPLE_RATE     16000
+#define BITS_SAMPLE     I2S_BITS_PER_SAMPLE_16BIT
+#define REC_MAX_LEN     32768    // 最大录音缓存
+#define SILENT_MS       1200     // 静音1.2s结束录音
+#define I2S_DMA_BUF_CNT 8
+#define I2S_DMA_BUF_LEN 128
+
+// ===================== 全局变量 =====================
+WebSocketsClient webSocket;
+MP3Decoder mp3Decoder;
+
+// 百度Token缓存
+String baiduAccessToken = "";
+unsigned long tokenExpireTime = 0;
+const unsigned long TOKEN_VALID_SEC = 29UL * 24 * 3600;
+
+// LLM流式缓存
+String llmFullReply = "";
+bool wsIsConnected = false;
+
+// I2S状态标记
+bool micRecording = false;
+bool audioPlaying = false;
+
+// ===================== 函数声明 =====================
+// 底层硬件
+void connectWiFi();
+void checkWiFiReconnect();
+bool setupSPIFFS();
+void initI2S();
+void closeI2SPlay();
+void closeI2SRecord();
+
+// 工具封装
+String urlEncode(const String &text);
+String hmacSha256(String key, String data);
+String getBaiduToken();
+
+// 语音云端接口
+String speechToText(uint8_t *pcmData, size_t dataLen);
+bool textToAudioBase64(const String &text, String &outBase64);
+
+// 录音播放
+String autoRecordVAD();
+void playBase64Audio(const String &b64Str);
+
+// 大模型对话
+String chatSparkLLM(const String &userMsg);
+void webSocketCallback(WStype_t type, uint8_t *payload, size_t length);
+
+// 状态打印&屏幕
+void showStatusLog(const String &msg);
+void printError(const String &err);
+
+// ===================== Setup初始化 =====================
+void setup()
+{
+  Serial.begin(115200);
+  delay(1000);
+  Serial.println(F("\n============================="));
+  Serial.println(F("  ESP32 XiaoZhi V3.0 Optimized"));
+  Serial.println(F("============================="));
+
+  // 文件系统
+  if (!setupSPIFFS())
+    showStatusLog("SPIFFS挂载警告，无缓存");
+
+  // 网络
+  connectWiFi();
+
+  // I2S音频硬件初始化
+  initI2S();
+
+  // WebSocket绑定回调、自动重连
+  webSocket.onEvent(webSocketCallback);
+  webSocket.setReconnectInterval(3000);
+
+  showStatusLog("系统就绪，输入rec录音对话");
+}
+
+// ===================== 主循环 =====================
+void loop()
+{
+  // WebSocket后台轮询
+  if (wsIsConnected)
+    webSocket.loop();
+
+  // WiFi掉线自动重连检测
+  checkWiFiReconnect();
+
+  // 串口交互
+  if (Serial.available() > 0)
+  {
+    String cmd = Serial.readStringUntil('\n');
+    cmd.trim();
+    if (cmd == "") return;
+
+    // 语音录音模式
+    if (cmd == "rec")
+    {
+      String voiceText = autoRecordVAD();
+      if (voiceText.length() == 0)
+      {
+        printError("未识别到人声，请重录");
+        return;
+      }
+      Serial.print(F("[语音识别] "));
+      Serial.println(voiceText);
+
+      // 请求大模型
+      String aiAns = chatSparkLLM(voiceText);
+      Serial.print(F("[AI回复] "));
+      Serial.println(aiAns);
+
+      // TTS合成并播放
+      String audioB64;
+      if (textToAudioBase64(aiAns, audioB64))
+        playBase64Audio(audioB64);
+      else
+        printError("语音合成失败");
+    }
+    // 纯文字对话模式
+    else
+    {
+      Serial.print(F("[用户文字] "));
+      Serial.println(cmd);
+      String aiAns = chatSparkLLM(cmd);
+      Serial.print(F("[AI回复] "));
+      Serial.println(aiAns);
+
+      String audioB64;
+      if (textToAudioBase64(aiAns, audioB64))
+        playBase64Audio(audioB64);
+    }
+    showStatusLog("等待指令：输入rec录音");
+  }
+  delay(50);
+}
+
+// ===================== WiFi相关 =====================
+void connectWiFi()
+{
+  showStatusLog("正在连接WiFi...");
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+
+  uint16_t tryCnt = 0;
+  while (WiFi.status() != WL_CONNECTED && tryCnt < 30)
+  {
+    delay(500);
+    Serial.print(".");
+    tryCnt++;
+  }
+
+  if (WiFi.status() == WL_CONNECTED)
+  {
+    Serial.println();
+    showStatusLog("WiFi连接成功");
+    Serial.print(F("本机IP: "));
+    Serial.println(WiFi.localIP().toString());
+  }
+  else
+  {
+    printError("WiFi连接失败，5s后重启");
+    delay(5000);
+    ESP.restart();
+  }
+}
+
+void checkWiFiReconnect()
+{
+  if (WiFi.status() == WL_CONNECTED) return;
+  printError("WiFi掉线，尝试重连");
+  connectWiFi();
+}
+
+// ===================== SPIFFS文件系统 =====================
+bool setupSPIFFS()
+{
+  if (!SPIFFS.begin(true)) return false;
+  size_t total = SPIFFS.totalBytes() / 1024;
+  size_t used = SPIFFS.usedBytes() / 1024;
+  Serial.print(F("[SPIFFS]总空间:"));
+  Serial.print(total);
+  Serial.print(F("KB 已使用:"));
+  Serial.print(used);
+  Serial.println(F("KB"));
+  return true;
+}
+
+// ===================== I2S音频硬件 =====================
+void initI2S()
+{
+  showStatusLog("初始化I2S音频通道");
+  i2s_config_t i2sCfg = {
+      .mode = (i2s_mode_t)(I2S_MODE_MASTER | I2S_MODE_RX | I2S_MODE_TX),
+      .sample_rate = SAMPLE_RATE,
+      .bits_per_sample = BITS_SAMPLE,
+      .channel_format = I2S_CHANNEL_FMT_ONLY_LEFT,
+      .communication_format = I2S_COMM_FORMAT_STAND_I2S,
+      .intr_alloc_flags = ESP_INTR_FLAG_LEVEL1,
+      .dma_buf_count = I2S_DMA_BUF_CNT,
+      .dma_buf_len = I2S_DMA_BUF_LEN,
+      .use_apll = false,
+      .tx_desc_auto_clear = true,
+      .fixed_mclk = 0};
+
+  esp_err_t ret = i2s_driver_install(I2S_NUM_0, &i2sCfg, 0, nullptr);
+  if (ret != ESP_OK)
+  {
+    printError("I2S驱动安装失败");
+    return;
+  }
+
+  i2s_pin_config_t pinCfg = {
+      .bck_io_num = I2S_MIC_SCK,
+      .ws_io_num = I2S_MIC_WS,
+      .data_out_num = I2S_AMP_DIN,
+      .data_in_num = I2S_MIC_SD};
+
+  i2s_set_pin(I2S_NUM_0, &pinCfg);
+  showStatusLog("I2S就绪");
+}
+
+void closeI2SPlay()
+{
+  i2s_zero_dma_buffer(I2S_NUM_0);
+  audioPlaying = false;
+}
+
+void closeI2SRecord()
+{
+  micRecording = false;
+}
+
+// ===================== 通用工具函数 =====================
+String urlEncode(const String &text)
+{
+  String res;
+  for (char c : text)
+  {
+    if (isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~')
+      res += c;
+    else if (c == ' ')
+      res += '+';
+    else
+    {
+      char buf[4];
+      sprintf(buf, "%%%02X", (uint8_t)c);
+      res += buf;
+    }
+  }
+  return res;
+}
+
+String hmacSha256(String key, String data)
+{
+  uint8_t hash[32];
+  mbedtls_md_hmac(mbedtls_md_info_from_type(MBEDTLS_MD_SHA256),
+                  (uint8_t *)key.c_str(), key.length(),
+                  (uint8_t *)data.c_str(), data.length(), hash);
+  String hexStr;
+  for (int i = 0; i < 32; i++)
+  {
+    char tmp[3];
+    sprintf(tmp, "%02x", hash[i]);
+    hexStr += tmp;
+  }
+  return hexStr;
+}
+
+// ===================== 百度Token管理 =====================
+String getBaiduToken()
+{
+  // 缓存有效直接返回
+  if (millis() < tokenExpireTime && baiduAccessToken.length() > 0)
+    return baiduAccessToken;
+
+  showStatusLog("请求百度鉴权Token");
+  String url = "https://aip.baidubce.com/oauth/2.0/token";
+  url += "?grant_type=client_credentials&client_id=";
+  url += BAIDU_API_KEY;
+  url += "&client_secret=";
+  url += BAIDU_SECRET_KEY;
+
+  HTTPClient http;
+  http.begin(url);
+  http.setTimeout(6000);
+  int code = http.GET();
+  String token = "";
+
+  if (code == HTTP_CODE_OK)
+  {
+    String payload = http.getString();
+    DynamicJsonDocument doc(1024);
+    DeserializationError err = deserializeJson(doc, payload);
+    if (!err)
+    {
+      token = doc["access_token"].as<String>();
+      baiduAccessToken = token;
+      tokenExpireTime = millis() + TOKEN_VALID_SEC * 1000UL;
+      showStatusLog("百度Token获取成功");
+    }
+    else
+      printError("Token JSON解析失败");
+  }
+  else
+    printError("Token请求HTTP错误:" + String(code));
+
+  http.end();
+  return token;
+}
+
+// ===================== 百度语音识别 ASR =====================
+String speechToText(uint8_t *pcmData, size_t dataLen)
+{
+  String token = getBaiduToken();
+  if (token == "") return "";
+
+  size_t b64Max = (dataLen + 2) / 3 * 4 + 1;
+  char *b64Buf = (char *)malloc(b64Max);
+  if (!b64Buf)
+  {
+    printError("ASR内存分配失败");
+    return "";
+  }
+  size_t b64OutLen;
+  mbedtls_base64_encode((uint8_t *)b64Buf, b64Max, &b64OutLen, pcmData, dataLen);
+
+  DynamicJsonDocument reqDoc(4096);
+  reqDoc["format"] = "pcm";
+  reqDoc["rate"] = SAMPLE_RATE;
+  reqDoc["channel"] = 1;
+  reqDoc["cuid"] = "esp32_xiaozhi_v3";
+  reqDoc["token"] = token;
+  reqDoc["speech"] = String(b64Buf);
+  reqDoc["len"] = dataLen;
+  free(b64Buf);
+
+  String postJson;
+  serializeJson(reqDoc, postJson);
+
+  HTTPClient http;
+  http.begin("http://vop.baidu.com/server_api");
+  http.addHeader("Content-Type", "application/json");
+  int httpCode = http.POST(postJson);
+  String resultText = "";
+
+  if (httpCode == HTTP_CODE_OK)
+  {
+    String resp = http.getString();
+    DynamicJsonDocument respDoc(2048);
+    deserializeJson(respDoc, resp);
+    int errNo = respDoc["err_no"].as<int>();
+    if (errNo == 0)
+      resultText = respDoc["result"][0].as<String>();
+    else
+      printError("识别接口错误码:" + String(errNo));
+  }
+  else
+    printError("ASR HTTP失败:" + String(httpCode));
+  http.end();
+  return resultText;
+}
+
+// ===================== 百度语音合成 TTS =====================
+bool textToAudioBase64(const String &text, String &outBase64)
+{
+  outBase64 = "";
+  String token = getBaiduToken();
+  if (token == "") return false;
+
+  String url = "http://tsn.baidu.com/text2audio";
+  url += "?tex=" + urlEncode(text);
+  url += "&lan=zh&cuid=esp32_xiaozhi_v3&ctp=1&tok=" + token;
+  url += "&spd=5&pit=5&vol=10&per=0";
+
+  HTTPClient http;
+  http.begin(url);
+  http.setTimeout(12000);
+  int code = http.GET();
+  bool ok = false;
+
+  if (code == HTTP_CODE_OK)
+  {
+    int mp3Len = http.getSize();
+    if (mp3Len <= 0)
+    {
+      printError("TTS无音频数据");
+      http.end();
+      return false;
+    }
+    uint8_t *mp3Raw = (uint8_t *)malloc(mp3Len);
+    if (!mp3Raw)
+    {
+      printError("TTS内存不足");
+      http.end();
+      return false;
+    }
+    http.getStream().readBytes(mp3Raw, mp3Len);
+
+    // MP3转Base64
+    size_t b64Max = (mp3Len + 2) / 3 * 4 + 1;
+    char *b64Buf = (char *)malloc(b64Max);
+    if (b64Buf)
+    {
+      size_t outLen;
+      mbedtls_base64_encode((uint8_t *)b64Buf, b64Max, &outLen, mp3Raw, mp3Len);
+      outBase64 = String(b64Buf);
+      free(b64Buf);
+      ok = true;
+    }
+    free(mp3Raw);
+  }
+  else
+    printError("TTS HTTP错误:" + String(code));
+  http.end();
+  return ok;
+}
+
+// ===================== VAD自动录音 =====================
+String autoRecordVAD()
+{
+  showStatusLog("开始录音，静音1.2s自动结束");
+  micRecording = true;
+  uint8_t recBuffer[REC_MAX_LEN] = {0};
+  size_t totalRead = 0;
+  unsigned long silentTimer = 0;
+  const uint16_t VOL_THRESHOLD = 90;
+
+  while (micRecording)
+  {
+    uint8_t tempBuf[1024];
+    size_t readLen;
+    esp_err_t ret = i2s_read(I2S_NUM_0, tempBuf, sizeof(tempBuf), &readLen, 10);
+    if (ret != ESP_OK || readLen == 0) continue;
+
+    // 简易音量检测VAD
+    int16_t *pcm16 = (int16_t *)tempBuf;
+    int avgVol = 0;
+    uint16_t sampleCnt = readLen / 2;
+    for (uint16_t i = 0; i < sampleCnt; i++)
+      avgVol += abs(pcm16[i]);
+    avgVol /= sampleCnt;
+
+    if (avgVol < VOL_THRESHOLD)
+      silentTimer += 10;
+    else
+      silentTimer = 0;
+
+    // 静音超时停止录音
+    if (silentTimer > SILENT_MS) break;
+    // 缓存溢出保护
+    if (totalRead + readLen >= REC_MAX_LEN) break;
+
+    memcpy(recBuffer + totalRead, tempBuf, readLen);
+    totalRead += readLen;
+  }
+  closeI2SRecord();
+  showStatusLog("录音结束，识别中...");
+  return speechToText(recBuffer, totalRead);
+}
+
+// ===================== Base64音频解码播放 =====================
+void playBase64Audio(const String &b64Str)
+{
+  showStatusLog("语音播放中");
+  audioPlaying = true;
+  size_t maxMp3 = b64Str.length() * 3 / 4 + 4;
+  uint8_t *mp3Bin = (uint8_t *)malloc(maxMp3);
+  if (!mp3Bin)
+  {
+    printError("播放内存分配失败");
+    return;
+  }
+  size_t mp3RealLen;
+  int decodeRet = mbedtls_base64_decode(mp3Bin, maxMp3, &mp3RealLen,
+                                        (uint8_t *)b64Str.c_str(), b64Str.length());
+  if (decodeRet != 0)
+  {
+    printError("Base64解码失败");
+    free(mp3Bin);
+    return;
+  }
+
+  // MP3软解码输出PCM至I2S
+  mp3Decoder.begin();
+  uint8_t pcmOut[1024];
+  size_t offset = 0;
+  while (offset < mp3RealLen)
+  {
+    int frameSize = mp3Decoder.decodeFrame(mp3Bin + offset, mp3RealLen - offset, pcmOut, sizeof(pcmOut));
+    if (frameSize <= 0) break;
+    size_t writeCnt;
+    i2s_write(I2S_NUM_0, pcmOut, frameSize, &writeCnt, portMAX_DELAY);
+    offset += frameSize;
+  }
+  mp3Decoder.end();
+  free(mp3Bin);
+  closeI2SPlay();
+  showStatusLog("播放完成");
+}
+
+// ===================== 讯飞星火WebSocket回调 =====================
+void webSocketCallback(WStype_t type, uint8_t *payload, size_t length)
+{
+  switch (type)
+  {
+    case WStype_DISCONNECTED:
+      Serial.println(F("[WS]断开连接"));
+      wsIsConnected = false;
+      break;
+    case WStype_CONNECTED:
+      Serial.println(F("[WS]连接成功"));
+      wsIsConnected = true;
+      break;
+    case WStype_TEXT:
+    {
+      DynamicJsonDocument doc(4096);
+      DeserializationError err = deserializeJson(doc, payload, length);
+      if (!err)
+      {
+        String content = doc["payload"]["choices"]["text"][0]["content"].as<String>();
+        llmFullReply += content;
+        uint8_t status = doc["payload"]["choices"]["status"].as<uint8_t>();
+        if (status == 2)
+          Serial.println(F("[LLM]流式接收完成"));
+      }
+      break;
+    }
+    case WStype_ERROR:
+      printError("WebSocket通信异常");
+      break;
+    default: break;
+  }
+}
+
+// ===================== 讯飞大模型对话 =====================
+String chatSparkLLM(const String &userMsg)
+{
+  llmFullReply = "";
+  wsIsConnected = false;
+
+  // 生成鉴权签名
+  unsigned long ts = millis() / 1000;
+  String dateStr = String(ts);
+  String signOrigin = "host: spark-api.xf-yun.com\n";
+  signOrigin += "date: " + dateStr + "\n";
+  signOrigin += "GET /v1/chat";
+  String sign = hmacSha256(XF_API_SECRET, signOrigin);
+
+  String authRaw = "api_key=\"" + String(XF_API_KEY) + "\",algorithm=\"hmac-sha256\",headers=\"host date request-line\",signature=\"" + sign + "\"";
+  String authEncode = urlEncode(authRaw);
+
+  // 建立加密WebSocket
+  webSocket.disconnect();
+  String wsPath = "/v1/chat?authorization=" + authEncode + "&date=" + dateStr;
+  webSocket.beginSSL("spark-api.xf-yun.com", 443, wsPath);
+
+  // 等待连接
+  unsigned long waitStart = millis();
+  while (!wsIsConnected && millis() - waitStart < 5000)
+  {
+    webSocket.loop();
+    delay(10);
+  }
+  if (!wsIsConnected)
+  {
+    printError("讯飞服务连接超时");
+    return "网络连接失败，请检查讯飞密钥与网络";
+  }
+
+  // 组装请求报文
+  DynamicJsonDocument sendDoc(1024);
+  sendDoc["header"]["app_id"] = XF_APP_ID;
+  sendDoc["parameter"]["chat"]["domain"] = "general";
+  sendDoc["parameter"]["chat"]["temperature"] = 0.6;
+  sendDoc["payload"]["message"]["text"][0]["role"] = "user";
+  sendDoc["payload"]["message"]["text"][0]["content"] = userMsg;
+  String sendJson;
+  serializeJson(sendDoc, sendJson);
+  webSocket.sendTXT(sendJson);
+
+  // 等待完整流式返回
+  waitStart = millis();
+  while (millis() - waitStart < 8000)
+  {
+    webSocket.loop();
+    delay(20);
+  }
+  webSocket.disconnect();
+  return llmFullReply.length() > 0 ? llmFullReply : "AI暂时无回复";
+}
+
+// ===================== 日志打印 =====================
+void showStatusLog(const String &msg)
+{
+  Serial.print(F("[状态] "));
+  Serial.println(msg);
+}
+
+void printError(const String &err)
+{
+  Serial.print(F("[错误] "));
+  Serial.println(err);
+}
+// ============================================================
+// END OF MAIN CODE
+// ============================================================
+
+/**
+ * ============================================================
+ * DISCLAIMER & ACKNOWLEDGEMENTS
+ * ============================================================
+ * 
+ * This project is provided "AS IS" for educational and reference 
+ * purposes only. It is not affiliated with, endorsed by, or 
+ * sponsored by the original project authors.
+ * 
+ * For production use, feature updates, and community support, 
+ * please refer to the official repository:
+ * https://github.com/78/xiaozhi-esp32
+ * 
+ * This personal edition was created to:
+ * 1. Document the learning process of understanding the 
+ *    xiaozhi-esp32 codebase
+ * 2. Experiment with alternative hardware configurations
+ * 3. Share specific adaptations that may be useful to others 
+ *    with similar hardware
+ * 4. Contribute back to the community by documenting 
+ *    non-obvious setup details
+ * 
+ * Based on original work by 78
+ * Original License: MIT
+ * 
+ * Thank you to the original author for creating such an 
+ * amazing open-source project!!!
+ ===========================
